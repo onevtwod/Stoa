@@ -1,0 +1,238 @@
+version: '3.8'
+
+services:
+  # Zookeeper for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    hostname: zookeeper
+    container_name: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-logs:/var/lib/zookeeper/log
+    networks:
+      - md-network
+
+  # Kafka
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    hostname: kafka
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "9101:9101"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_JMX_PORT: 9101
+      KAFKA_JMX_HOSTNAME: localhost
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_DEFAULT_REPLICATION_FACTOR: 1
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - md-network
+
+  # Redis
+  redis:
+    image: redis:7-alpine
+    hostname: redis
+    container_name: redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    networks:
+      - md-network
+
+  # Prometheus
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    hostname: prometheus
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - md-network
+
+  # Grafana
+  grafana:
+    image: grafana/grafana:10.0.0
+    hostname: grafana
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: false
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+    networks:
+      - md-network
+
+  # Mock Venue Server (Binance)
+  mock-binance:
+    image: node:18-alpine
+    hostname: mock-binance
+    container_name: mock-binance
+    ports:
+      - "8081:8080"
+    working_dir: /app
+    volumes:
+      - ./mock-venues/binance:/app
+    command: sh -c "npm install && npm start"
+    environment:
+      PORT: 8080
+      VENUE: binance
+      SYMBOLS: BTCUSDT,ETHUSDT,ADAUSDT,SOLUSDT
+      RATE: 1000
+    networks:
+      - md-network
+
+  # Mock Venue Server (OKX)
+  mock-okx:
+    image: node:18-alpine
+    hostname: mock-okx
+    container_name: mock-okx
+    ports:
+      - "8082:8080"
+    working_dir: /app
+    volumes:
+      - ./mock-venues/okx:/app
+    command: sh -c "npm install && npm start"
+    environment:
+      PORT: 8080
+      VENUE: okx
+      SYMBOLS: BTC-USDT,ETH-USDT,ADA-USDT,SOL-USDT
+      RATE: 800
+    networks:
+      - md-network
+
+  # Mock Venue Server (Coinbase)
+  mock-coinbase:
+    image: node:18-alpine
+    hostname: mock-coinbase
+    container_name: mock-coinbase
+    ports:
+      - "8083:8080"
+    working_dir: /app
+    volumes:
+      - ./mock-venues/coinbase:/app
+    command: sh -c "npm install && npm start"
+    environment:
+      PORT: 8080
+      VENUE: coinbase
+      SYMBOLS: BTC-USD,ETH-USD,ADA-USD,SOL-USD
+      RATE: 600
+    networks:
+      - md-network
+    # Market Data Fan-In Service
+  md-fanin:
+    build: .
+    hostname: md-fanin
+    container_name: md-fanin
+    ports:
+      - "8080:8080"
+      - "9091:9090"
+    depends_on:
+      - kafka
+      - redis
+      - mock-binance
+      - mock-okx
+      - mock-coinbase
+    environment:
+      # Kafka Configuration
+      KAFKA_BOOTSTRAP: kafka:29092
+      KAFKA_TOPIC: marketdata.events
+
+      # Redis Configuration
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+
+      # Fan-In Configuration
+      FANIN_QUEUECAPACITYPERVENUE: 100000
+      FANIN_REORDERWINDOWMS: 10
+      FANIN_MINBATCH: 512
+      FANIN_MAXBATCH: 10000
+
+      # Metrics Configuration
+      METRICS_ENABLED: true
+      METRICS_PORT: 9090
+
+      # Server Configuration
+      SERVER_PORT: 8080
+      SERVER_HOST: 0.0.0.0
+    command: [ "sh", "-c", "java $JAVA_OPTS -jar app.jar" ]
+    networks:
+      - md-network
+    restart: unless-stopped
+
+  # Kafka UI (for debugging)
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    hostname: kafka-ui
+    container_name: kafka-ui
+    ports:
+      - "8084:8080"
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - md-network
+
+  # Redis Commander (for debugging)
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    hostname: redis-commander
+    container_name: redis-commander
+    ports:
+      - "8085:8081"
+    depends_on:
+      - redis
+    environment:
+      REDIS_HOSTS: local:redis:6379
+    networks:
+      - md-network
+
+volumes:
+  zookeeper-data:
+  zookeeper-logs:
+  kafka-data:
+  redis-data:
+  prometheus-data:
+  grafana-data:
+
+
+networks:
+  md-network:
+    driver: bridge
